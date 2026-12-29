@@ -37,7 +37,7 @@ async def test_probe_runs_only_the_fixed_command_and_reports_each_line(monkeypat
     assert "[probe] 93b0  /app/bin/ble" in hub.lines
     assert hub.lines[-1].startswith("[probe] done")
     # The capture's httpd must not outlive the probe.
-    assert seen["sent"] == ["killall httpd 2>/dev/null"]
+    assert seen["sent"] == [P.STOP_HTTPD_COMMAND]
 
 
 async def test_probe_says_failed_when_the_device_never_answers(monkeypatch):
@@ -47,7 +47,7 @@ async def test_probe_says_failed_when_the_device_never_answers(monkeypatch):
 
     assert hub.lines[-1].startswith("[probe] FAILED")
     assert not any(line.startswith("[probe] done") for line in hub.lines)
-    assert seen["sent"] == ["killall httpd 2>/dev/null"]
+    assert seen["sent"] == [P.STOP_HTTPD_COMMAND]
 
 
 def test_probe_command_only_reads():

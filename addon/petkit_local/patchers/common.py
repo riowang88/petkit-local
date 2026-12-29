@@ -28,6 +28,16 @@ DEVICE_HTTPD_PORT = 8888
 #: It cannot share 8888: that instance is rooted at /app/bin, which is
 #: read-only squashfs, so nothing can be written there for it to serve.
 DEVICE_PROBE_PORT = 8889
+#: Stops both temporary file servers. `killall httpd` alone does nothing on a T6
+#: (fw 966): started as `busybox httpd`, the process is named `busybox`, and the
+#: leaked server kept offering /tmp, Wi-Fi password included, to the whole LAN.
+#: So it is found by its command line; killall stays for a busybox that renames
+#: the process. `[h]` keeps the pattern from matching the shell running this.
+#: Only `ps`, `grep`, `read` and `kill`: these boxes have no pidof or pkill.
+STOP_HTTPD_COMMAND = (
+    "ps | grep 'busybox [h]ttpd' | while read pid rest; do kill $pid; done; "
+    "killall httpd 2>/dev/null"
+)
 STAGE_DIR = "/tmp/petkit_patcher"
 
 #: app_init.sh is ~1 KB today and every patcher rewrites it.

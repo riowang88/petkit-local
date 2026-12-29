@@ -25,7 +25,8 @@ from petkit_local.patchers.cacert import (
 from petkit_local.patchers.camera import PATCHER_INFO as CAMERA_PATCHER
 from petkit_local.patchers.cloud import PATCHER_INFO as CLOUD_PATCHER, patch_cloud
 from petkit_local.patchers.common import (
-    DEVICE_HTTPD_PORT, TALK_SINK_NAME, TALK_SINK_SCRIPT, app_init_wrapper_path,
+    DEVICE_HTTPD_PORT, STOP_HTTPD_COMMAND, TALK_SINK_NAME, TALK_SINK_SCRIPT,
+    app_init_wrapper_path,
     RELOCATED_SYSLIB_CONFIG_KEY, build_patch_state_cmd, build_wrapper_remove_cmd,
     cleanup_staged, detect_patch_storage_dir,
     download_from_device, ensure_space_for, generate_app_init_wrapper, md5hex,
@@ -57,7 +58,7 @@ log = logging.getLogger(__name__)
 
 
 #: One lock per device id, so patcher runs on the same device serialise. They
-#: share the device's `killall httpd`, its /system writes and its reboot, none
+#: share the device's `STOP_HTTPD_COMMAND`, its /system writes and its reboot, none
 #: of which tolerate a second run interleaving.
 _PATCHER_LOCKS: dict[int, asyncio.Lock] = {}
 
@@ -186,18 +187,24 @@ async def api_patcher_apply(request: web.Request) -> web.Response:
         """
         try:
             # One run at a time per device. Two concurrent runs would race over
-            # `killall httpd` — which is global and cannot target a port — and
+            # `STOP_HTTPD_COMMAND` — which stops every httpd, whatever its port — and
             # each would tear down the other's file server mid-transfer.
             lock = _PATCHER_LOCKS.setdefault(did, asyncio.Lock())
             if lock.locked():
                 hub.publish("patcher", did,
                             f"[{patcher_id}] waiting for the running patcher to finish...")
             async with lock:
-                if action == "remove":
-                    await _patcher_remove(d, patcher_id, device_ip, download_base,
-                                          hub, request.app)
-                else:
-                    await _patcher_apply(d, patcher_id, device_ip, download_base, hub, request.app)
+                try:
+                    if action == "remove":
+                        await _patcher_remove(d, patcher_id, device_ip, download_base,
+                                              hub, request.app)
+                    else:
+                        await _patcher_apply(d, patcher_id, device_ip, download_base,
+                                             hub, request.app)
+                finally:
+                    # A run refused halfway (no space, a conflict) never reaches
+                    # the reboot that would have ended the /tmp file server.
+                    await send_run_cmd(d, STOP_HTTPD_COMMAND, request.app.get("bridge"))
         except asyncio.CancelledError:
             hub.publish("patcher", did, f"[{patcher_id}] cancelled (shutting down)")
             raise
@@ -239,7 +246,7 @@ async def _run_probe(d: Device, device_ip: str, hub: EventHub, app: Any) -> None
     changes nothing.
 
     Shares the patcher lock because both use a temporary busybox httpd and
-    `killall httpd` cannot target a port: a probe and a patcher run interleaved
+    `STOP_HTTPD_COMMAND` cannot target a port: a probe and a patcher run interleaved
     would each tear down the other's file server.
     """
     did = d.petkit_id
@@ -255,7 +262,7 @@ async def _run_probe(d: Device, device_ip: str, hub: EventHub, app: Any) -> None
         finally:
             # The capture leaves its /tmp httpd listening; nothing the probe
             # started should outlive it.
-            await send_run_cmd(d, "killall httpd 2>/dev/null", bridge)
+            await send_run_cmd(d, STOP_HTTPD_COMMAND, bridge)
         if text is None:
             hub.publish("patcher", did,
                         f"[probe] FAILED: no answer within {PROBE_TIMEOUT:.0f}s — run_cmd "
@@ -352,7 +359,7 @@ async def _run_verify(d: Device, device_ip: str, hub: EventHub, app: Any) -> Non
             try:
                 answered = await _sync_active_patchers(d, device_ip, bridge, app["registry"])
             finally:
-                await send_run_cmd(d, "killall httpd 2>/dev/null", bridge)
+                await send_run_cmd(d, STOP_HTTPD_COMMAND, bridge)
     finally:
         _VERIFYING.discard(d.petkit_id)
     hub.publish("patcher", d.petkit_id,
@@ -483,9 +490,9 @@ async def _patcher_apply(d: Device, patcher_id: str, device_ip: str, download_ba
                 device_path = patched_file_path(staged_name, d)
         finally:
             # The space probe starts its OWN httpd on a different port, and
-            # `killall httpd` cannot target one — so the download server has to
+            # `STOP_HTTPD_COMMAND` cannot target one — so the download server has to
             # be gone before the probe runs, not merely before we finish.
-            await send_run_cmd(d, "killall httpd 2>/dev/null", bridge)
+            await send_run_cmd(d, STOP_HTTPD_COMMAND, bridge)
 
         # Only now, with the patched bytes in hand, is the exact requirement
         # known. Checking before staging means a device that cannot fit the
@@ -527,7 +534,7 @@ async def _patcher_apply(d: Device, patcher_id: str, device_ip: str, download_ba
             bin_name = SSH_ARCH_TO_BINARY[arch]
             hub.publish("patcher", did, f"{P} device is {arch}, using {bin_name}")
         finally:
-            await send_run_cmd(d, "killall httpd 2>/dev/null", bridge)
+            await send_run_cmd(d, STOP_HTTPD_COMMAND, bridge)
             await asyncio.sleep(2)
 
         bin_path = dropbear_path_for(arch)
@@ -605,7 +612,7 @@ async def _patcher_apply(d: Device, patcher_id: str, device_ip: str, download_ba
                         f"{P} patched ble md5={md5hex(ble_patched)[:12]} "
                         f"ctrl md5={md5hex(ctrl_patched)[:12]}")
         finally:
-            await send_run_cmd(d, "killall httpd 2>/dev/null", bridge)
+            await send_run_cmd(d, STOP_HTTPD_COMMAND, bridge)
 
         ble_path = patched_file_path(BLE_PATCHED_NAME, d)
         ctrl_path = patched_file_path(CTRL_PATCHED_NAME, d)

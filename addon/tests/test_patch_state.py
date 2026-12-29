@@ -172,7 +172,7 @@ async def test_opening_the_tab_checks_once_and_closes_the_httpd(monkeypatch):
     assert P._start_verify_if_due(d, app) == "verified"
     assert d.config["active_patchers"] == ["ssh"]
     assert P.run_cmd_capture.await_count == 1
-    assert "killall httpd" in send.await_args.args[1]
+    assert send.await_args.args[1] == P.STOP_HTTPD_COMMAND
 
 
 def test_an_offline_device_is_not_asked():
@@ -180,3 +180,22 @@ def test_an_offline_device_is_not_asked():
     d.online = False
     assert P._start_verify_if_due(d, {}) == "unverified"
     assert d.config["active_patchers"] == ["cloud"]
+
+
+async def test_a_refused_run_still_closes_the_httpd(monkeypatch):
+    """No room on the device means no reboot, so nothing else would end it."""
+    from petkit_local.web import panel
+
+    monkeypatch.setattr(P, "_patcher_apply", AsyncMock(side_effect=RuntimeError("no space")))
+    send = AsyncMock()
+    monkeypatch.setattr(P, "send_run_cmd", send)
+    d = device("ssh")
+    monkeypatch.setattr(P, "_device_or_404", lambda request: d)
+    request = MagicMock()
+    request.app = {"registry": MagicMock(), "hub": MagicMock(),
+                   "cfg": {"api_url": "http://192.0.2.1:80"}, panel.BACKGROUND_TASKS: set()}
+    request.json = AsyncMock(return_value={"patcher": "cloud"})
+    monkeypatch.setattr(P, "_json_body", AsyncMock(return_value={"patcher": "cloud"}))
+    assert (await P.api_patcher_apply(request)).status == 200
+    await asyncio.gather(*request.app[panel.BACKGROUND_TASKS])
+    assert [c.args[1] for c in send.await_args_list] == [P.STOP_HTTPD_COMMAND]
