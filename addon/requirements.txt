@@ -1,5 +1,6 @@
 aiohttp>=3.9,<4
-amqtt>=0.11,<1
+# amqtt is pinned exactly: mqtt/broker.py replaces a private method of it.
+amqtt==0.12.1
 aiomqtt>=2.0,<3
 cryptography>=42
 pyelftools>=0.30
