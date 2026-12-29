@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -25,8 +26,10 @@ from petkit_local.patchers.camera import PATCHER_INFO as CAMERA_PATCHER
 from petkit_local.patchers.cloud import PATCHER_INFO as CLOUD_PATCHER, patch_cloud
 from petkit_local.patchers.common import (
     DEVICE_HTTPD_PORT, TALK_SINK_NAME, TALK_SINK_SCRIPT, app_init_wrapper_path,
-    build_wrapper_remove_cmd, cleanup_staged, detect_patch_storage_dir,
+    RELOCATED_SYSLIB_CONFIG_KEY, build_patch_state_cmd, build_wrapper_remove_cmd,
+    cleanup_staged, detect_patch_storage_dir,
     download_from_device, ensure_space_for, generate_app_init_wrapper, md5hex,
+    parse_patch_state,
     patched_file_path, patcher_device_files, run_cmd_capture, send_run_cmd,
     stage_file, wait_for_heartbeat,
 )
@@ -58,6 +61,18 @@ log = logging.getLogger(__name__)
 #: of which tolerate a second run interleaving.
 _PATCHER_LOCKS: dict[int, asyncio.Lock] = {}
 
+#: `(time.monotonic(), answered)` of the last installed-patches check per device.
+#: Deliberately not persisted: after a restart the record is unproven again.
+_VERIFIED: dict[int, tuple[float, bool]] = {}
+
+#: Devices whose check is running now.
+_VERIFYING: set[int] = set()
+
+#: Opening the tab re-reads the device at most this often. Failed attempts count
+#: too, otherwise the reload that reports one would start the next.
+VERIFY_INTERVAL = 300.0
+VERIFY_TIMEOUT = 60.0
+
 ALL_PATCHERS: dict[str, dict[str, Any]] = {
     p["id"]: p for p in [
         MQTT_PATCHER, CLOUD_PATCHER, CACERT_PATCHER, CAMERA_PATCHER,
@@ -74,11 +89,17 @@ async def api_patcher_status(request: web.Request) -> web.Response:
     reported as active-and-`greyed` while the device holds an MQTT session,
     because a live session is proof the patch took regardless of what was
     recorded.
+
+    `active_patchers` is only what we last wrote. A factory reset wipes /system
+    without telling us, so the first look also starts a read-only check that
+    corrects the record. `verify` says how far to trust this answer:
+    "checking", "verified", or "unverified" (offline, or it did not answer).
     """
     d = _device_or_404(request)
     if not d.is_next_gen:
         return web.json_response({"patchers": {}, "device_ip": "", "supported": False})
 
+    verify = _start_verify_if_due(d, request.app)
     active = _get_active_patchers(d)
     result: dict[str, dict[str, Any]] = {}
     for pid, pinfo in ALL_PATCHERS.items():
@@ -103,7 +124,8 @@ async def api_patcher_status(request: web.Request) -> web.Response:
             entry["needs_pubkey"] = True
             entry["ssh_pubkey"] = d.config.get("ssh_pubkey", "")
         result[pid] = entry
-    return web.json_response({"patchers": result, "device_ip": d.state.get("ip", ""), "supported": True})
+    return web.json_response({"patchers": result, "device_ip": d.state.get("ip", ""), "supported": True,
+                              "verify": verify})
 
 
 async def api_patcher_apply(request: web.Request) -> web.Response:
@@ -270,8 +292,8 @@ async def api_device_probe(request: web.Request) -> web.Response:
 
 
 def _get_active_patchers(d: Device) -> set[str]:
-    """Determine which patchers are currently active for a device, based on
-    which patched files exist on /system (tracked in device config)."""
+    """The patchers recorded as installed. This is our bookkeeping, not the
+    device's state; `_sync_active_patchers` is what makes the two agree."""
     return set(d.config.get("active_patchers", []))
 
 
@@ -279,6 +301,100 @@ def _save_active_patchers(d: Device, active: set[str], registry: DeviceRegistry)
     """Record the active patcher set on the device and persist it."""
     d.config["active_patchers"] = sorted(active)
     registry.save()
+
+
+async def _sync_active_patchers(d: Device, device_ip: str, bridge: Any,
+                                registry: DeviceRegistry, *,
+                                timeout: float = VERIFY_TIMEOUT) -> bool:
+    """Correct the recorded patcher set from what the device really holds.
+
+    Works both ways. A factory reset leaves patches recorded that are gone, and
+    a patch installed over SSH or by the Android tool is missing from the record
+    until the next wrapper rewrite silently drops it.
+
+    The same read marks a relocated-flash unit, whose wrapper stops the stock
+    init from restoring a partition map it can no longer boot. Every wrapper we
+    write for such a unit has to keep doing that.
+
+    Returns:
+        Whether the device answered. Without an answer the record is untouched:
+        unknown is not "nothing installed".
+    """
+    files = sorted({f for p in ALL_PATCHERS.values() for f in patcher_device_files(p, d)})
+    text = await run_cmd_capture(d, device_ip, build_patch_state_cmd(files, d),
+                                 bridge=bridge, timeout=timeout)
+    installed = parse_patch_state(text, ALL_PATCHERS, d)
+    _VERIFIED[d.petkit_id] = (time.monotonic(), installed is not None)
+    if installed is None:
+        return False
+    if (text and "keep_bootargs.sh" in text and "update_bootargs.sh" in text
+            and not d.config.get(RELOCATED_SYSLIB_CONFIG_KEY)):
+        d.config[RELOCATED_SYSLIB_CONFIG_KEY] = True
+        registry.save()
+    recorded = _get_active_patchers(d)
+    if installed != recorded:
+        log.warning("Device %d: recorded patches %s, but the device holds %s; record corrected",
+                    d.petkit_id, sorted(recorded), sorted(installed))
+        _save_active_patchers(d, installed, registry)
+    return True
+
+
+async def _run_verify(d: Device, device_ip: str, hub: EventHub, app: Any) -> None:
+    """Check the installed patches once, then tell the panel to reload.
+
+    Holds the patcher lock for the reason `_run_probe` does. The httpd is always
+    killed afterwards: it serves /tmp, which holds the Wi-Fi password.
+    """
+    bridge = app.get("bridge")
+    answered = False
+    try:
+        async with _PATCHER_LOCKS.setdefault(d.petkit_id, asyncio.Lock()):
+            try:
+                answered = await _sync_active_patchers(d, device_ip, bridge, app["registry"])
+            finally:
+                await send_run_cmd(d, "killall httpd 2>/dev/null", bridge)
+    finally:
+        _VERIFYING.discard(d.petkit_id)
+    hub.publish("patcher", d.petkit_id,
+                "[verify] done - installed patches read from the device" if answered
+                else "[verify] FAILED: the device did not answer; showing the last record")
+
+
+def _start_verify_if_due(d: Device, app: web.Application) -> str:
+    """Start `_run_verify` unless one is recent or impossible; returns the state."""
+    did = d.petkit_id
+    if did in _VERIFYING:
+        return "checking"
+    device_ip = d.state.get("ip", "")
+    last = _VERIFIED.get(did)
+    settled = "verified" if last and last[1] else "unverified"
+    # A held lock is a patcher run, a probe or a check. The first re-reads the
+    # device itself, and none of them can share its httpd.
+    lock = _PATCHER_LOCKS.get(did)
+    if lock is not None and lock.locked():
+        return settled
+    if last and time.monotonic() - last[0] < VERIFY_INTERVAL:
+        return settled
+    if not device_ip or not d.online:
+        return "unverified"
+
+    # Imported in the call for the same reason as in `api_patcher_apply`.
+    from petkit_local.web.panel import _spawn_background  # noqa: PLC0415
+
+    # Marked before the task runs, so a second request cannot start another.
+    _VERIFYING.add(did)
+    _spawn_background(app, _run_verify(d, device_ip, app["hub"], app), name=f"patch-verify-{did}")
+    return "checking"
+
+
+def _ctrl_conflict(patcher_id: str, active: set[str]) -> str | None:
+    """The installed patch that also replaces /app/bin/ctrl, by display name.
+    Stacking the two would leave whichever mount runs last and hide the other."""
+    if patcher_id == "no_nfc" and "mqtt" in active:
+        return "MQTT"
+    if patcher_id == "mqtt" and "no_nfc" in active:
+        return "no-NFC"
+    return None
 
 
 async def _patcher_apply(d: Device, patcher_id: str, device_ip: str, download_base: str,
@@ -301,16 +417,10 @@ async def _patcher_apply(d: Device, patcher_id: str, device_ip: str, download_ba
     did = d.petkit_id
     reg = app["registry"]
     P = f"[{patcher_id}]"
-    # Both replace /app/bin/ctrl. Applying one on top of the other would leave
-    # whichever mount runs last, and hide the other patch.
-    already = _get_active_patchers(d)
-    if patcher_id == "no_nfc" and "mqtt" in already:
+    conflict = _ctrl_conflict(patcher_id, _get_active_patchers(d))
+    if conflict:
         hub.publish("patcher", did,
-                    f"{P} FAILED: remove the MQTT patch first — both replace ctrl")
-        return
-    if patcher_id == "mqtt" and "no_nfc" in already:
-        hub.publish("patcher", did,
-                    f"{P} FAILED: remove the no-NFC patch first — both replace ctrl")
+                    f"{P} FAILED: remove the {conflict} patch first — both replace ctrl")
         return
     # Which transport each run_cmd takes is decided per command by
     # `send_run_cmd`: a device that has joined MQTT stops polling the heartbeat
@@ -320,7 +430,21 @@ async def _patcher_apply(d: Device, patcher_id: str, device_ip: str, download_ba
     data_dir = cfg.get("data_dir", "/data") if "data_dir" in cfg else "/data"
     storage_dir = await detect_patch_storage_dir(d, device_ip, bridge=bridge)
     reg.save()
+    # The wrapper is regenerated from the whole recorded set. Without knowing what
+    # the device holds that could drop a patch, or the guard a relocated-flash
+    # unit cannot boot without, so no answer means no write.
+    if not await _sync_active_patchers(d, device_ip, bridge, reg):
+        hub.publish("patcher", did,
+                    f"{P} FAILED: the device did not report its installed patches; "
+                    "nothing was changed")
+        return
     wrapper_path = app_init_wrapper_path(d)
+    conflict = _ctrl_conflict(patcher_id, _get_active_patchers(d))
+    if conflict:
+        hub.publish("patcher", did,
+                    f"{P} FAILED: the device already holds the {conflict} patch, "
+                    "which also replaces ctrl; remove it first")
+        return
 
     if patcher_id in ("mqtt", "cloud", "cacert"):
         hub.publish("patcher", did, f"{P} starting temp httpd on device...")
@@ -576,6 +700,14 @@ async def _patcher_remove(d: Device, patcher_id: str, device_ip: str, download_b
     P = f"[{patcher_id}]"
     await detect_patch_storage_dir(d, device_ip, bridge=bridge)
     reg.save()
+    # The wrapper is regenerated from the whole recorded set. Without knowing what
+    # the device holds that could drop a patch, or the guard a relocated-flash
+    # unit cannot boot without, so no answer means no write.
+    if not await _sync_active_patchers(d, device_ip, bridge, reg):
+        hub.publish("patcher", did,
+                    f"{P} FAILED: the device did not report its installed patches; "
+                    "nothing was changed")
+        return
     wrapper_path = app_init_wrapper_path(d)
 
     active = _get_active_patchers(d)
@@ -590,7 +722,9 @@ async def _patcher_remove(d: Device, patcher_id: str, device_ip: str, download_b
     files = " ".join(file_paths)
     cleanup_cmds = f"rm -f {files}" if files else "true"
 
-    if active:
+    # A relocated-flash unit keeps a wrapper even with no patches left: the guard
+    # in it is what lets the unit boot at all.
+    if active or d.config.get(RELOCATED_SYSLIB_CONFIG_KEY):
         hub.publish("patcher", did, f"{P} uploading updated wrapper...")
         wrapper_content = generate_app_init_wrapper(active, d)
         stage_file("app_init.sh", wrapper_content.encode(), did)

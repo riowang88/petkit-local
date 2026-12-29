@@ -23,6 +23,11 @@ async function loadPatchers() {
     html += `<section class="sgroup">${head}`;
     if (!ip || ip === '?')
       html += '<p class="sub patch-wait">设备 IP 未知，等设备下次上报状态后才能应用补丁。</p>';
+    if (p.verify === 'checking')
+      html += '<p class="sub patch-wait">正在向设备核对实际安装的补丁，完成后自动刷新。</p>';
+    else if (p.verify === 'unverified')
+      html +=
+        '<p class="sub patch-wait">尚未向设备核对，以下是上次记录的状态，可能与设备实际情况不符。</p>';
     html += '<div class="sbox">';
     // Read-only, so no confirm(): it writes nothing and a reboot clears it.
     html += `<div class="patch">

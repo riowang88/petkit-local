@@ -53,7 +53,9 @@ function connectWS() {
     pushLog(e);
     if (e.kind === 'patcher') {
       const m = (e.summary || '').match(/^\[(\w+)\]/);
-      if (m) {
+      // The installed-patches check has no log box of its own to write into.
+      if (m && m[1] === 'verify') loadPatchers();
+      else if (m) {
         const lg = document.getElementById('plog_' + e.device_id + '_' + m[1]);
         if (lg) {
           lg.style.display = 'block';

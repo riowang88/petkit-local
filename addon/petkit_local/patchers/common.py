@@ -463,6 +463,30 @@ WRAPPER_HEADER_TEMPLATE = """\
 # Auto-generated. Bind-mounts patched files before running the stock init.
 """
 
+#: Device-config flag (bool) marking a unit whose flash was relocated because
+#: part of the NOR is dead, so syslib was moved in the U-Boot ``mtdparts`` env.
+#: The stock ``update_bootargs.sh`` would rewrite bootargs back to the standard
+#: layout, whose syslib partition then overlaps the dead region — the device
+#: boots from a syslib it cannot mount, with no serial fallback. Set per device;
+#: NEVER a global default — on a normal unit this would block legitimate
+#: bootargs updates.
+RELOCATED_SYSLIB_CONFIG_KEY = "relocated_syslib"
+
+#: Emitted first in the wrapper for a relocated unit, before SSH and before the
+#: stock init that calls update_bootargs.sh. Self-healing: it rewrites
+#: keep_bootargs.sh if /system lost it, so a missing file can never let the
+#: stock script run and reset bootargs. The chmod matters for the same reason
+#: every bind source is chmod'd — a bind-mount carries the source mode across.
+RELOCATED_SYSLIB_BLOCK = """\
+# Relocated syslib layout: part of this unit's NOR is dead, so bootargs must
+# not be reset to the stock partition map (its syslib overlaps the dead cells).
+# Neutralise the stock update_bootargs.sh by binding a no-op over it; recreate
+# the no-op first so a missing file can never let the stock script through.
+[ -f {store}/keep_bootargs.sh ] || printf '#!/bin/sh\\necho "bootargs kept: relocated syslib layout"\\n' > {store}/keep_bootargs.sh
+chmod +x {store}/keep_bootargs.sh
+mount --bind {store}/keep_bootargs.sh /app/script/update_bootargs.sh
+"""
+
 WRAPPER_FOOTER = """\
 
 # Run the stock init (which starts all processes using the patched files)
@@ -586,6 +610,13 @@ def generate_app_init_wrapper(active_patchers: set[str],
     lines = [WRAPPER_HEADER_TEMPLATE.format(
         wrapper=app_init_wrapper_path(device))]
     store = patch_storage_dir(device)
+    # First of all, before anything else and before the stock init: a relocated
+    # unit must keep the stock script from resetting bootargs to a layout that
+    # no longer boots. This is a device property, not a user patch, so it is
+    # driven by device config rather than the active-patcher set — the whole
+    # point is that it survives every wrapper regeneration.
+    if device is not None and device.config.get(RELOCATED_SYSLIB_CONFIG_KEY):
+        lines.append(RELOCATED_SYSLIB_BLOCK.format(store=store))
     # Pre-init: things that must run before stock init (SSH, the talk sink).
     for pid in ("ssh", "talk"):
         if pid in active_patchers and pid in PRE_INIT_BLOCKS:
@@ -595,6 +626,69 @@ def generate_app_init_wrapper(active_patchers: set[str],
             lines.append(BIND_MOUNT_TEMPLATES[pid].format(store=store))
     lines.append(WRAPPER_FOOTER)
     return "".join(lines)
+
+
+#: Bracket the wrapper text and close the reply of `build_patch_state_cmd`. The
+#: last one is what separates "the device says nothing is installed" from "the
+#: device did not really answer".
+_STATE_WRAPPER_BEGIN = "PK_WRAPPER_BEGIN"
+_STATE_WRAPPER_END = "PK_WRAPPER_END"
+_STATE_HAVE = "PK_HAVE "
+_STATE_OK = "PK_STATE_OK"
+
+
+def _patcher_boot_lines(patcher_id: str, store: str) -> list[str]:
+    """The wrapper lines without which `patcher_id` does nothing at boot.
+
+    Taken from the generator's own templates so the two cannot drift. The
+    comments and the `chmod +x` lines are left out: wrappers written with a
+    chmod, or by hand, install the patch just as well.
+    """
+    block = (BIND_MOUNT_TEMPLATES.get(patcher_id)
+             or PRE_INIT_BLOCKS.get(patcher_id, "")).format(store=store)
+    needles = ("mount --bind ", f"{store}/dropbear ", f"{store}/{TALK_SINK_NAME}")
+    return [line.strip() for line in block.splitlines()
+            if not line.startswith("#") and any(n in line for n in needles)]
+
+
+def build_patch_state_cmd(files: Sequence[str], device: Device | None = None) -> str:
+    """Read-only command reporting the boot wrapper and which `files` exist."""
+    wrapper = app_init_wrapper_path(device)
+    return (
+        f"echo {_STATE_WRAPPER_BEGIN}; "
+        f"if [ -e {wrapper} ]; then cat {wrapper} && echo && echo {_STATE_WRAPPER_END}; "
+        f"else echo {_STATE_WRAPPER_END}; fi; "
+        f"for f in {' '.join(files)}; do [ -s $f ] && echo {_STATE_HAVE}$f; done; "
+        f"echo {_STATE_OK}"
+    )
+
+
+def parse_patch_state(text: str | None, patchers: dict[str, dict[str, Any]],
+                      device: Device | None = None) -> set[str] | None:
+    """Which patchers the device itself holds, from `build_patch_state_cmd`.
+
+    A patcher counts only if the wrapper runs it at boot AND every file it
+    declares is there: a mount whose source is gone does nothing, and a leftover
+    file nothing mounts does nothing either.
+
+    Returns:
+        The installed patcher ids, or None when the reply is missing or
+        incomplete. None means UNKNOWN and must never be read as "none".
+    """
+    lines = [line.strip() for line in (text or "").splitlines()]
+    if (_STATE_OK not in lines or _STATE_WRAPPER_BEGIN not in lines
+            or _STATE_WRAPPER_END not in lines):
+        return None
+    wrapper = set(lines[lines.index(_STATE_WRAPPER_BEGIN) + 1:lines.index(_STATE_WRAPPER_END)])
+    have = {line[len(_STATE_HAVE):] for line in lines if line.startswith(_STATE_HAVE)}
+    store = patch_storage_dir(device)
+    installed = set()
+    for pid, pinfo in patchers.items():
+        needed = _patcher_boot_lines(pid, store)
+        if (needed and wrapper.issuperset(needed)
+                and have.issuperset(patcher_device_files(pinfo, device))):
+            installed.add(pid)
+    return installed
 
 
 def build_wrapper_upload_cmd(active_patchers: set[str],

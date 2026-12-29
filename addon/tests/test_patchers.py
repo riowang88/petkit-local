@@ -258,6 +258,7 @@ async def test_talk_apply_stages_sink_and_wrapper(monkeypatch, tmp_path):
     from petkit_local.web.api import patchers as P
 
     monkeypatch.setattr(P, "detect_patch_storage_dir", AsyncMock(return_value="/system"))
+    monkeypatch.setattr(P, "_sync_active_patchers", AsyncMock(return_value=True))
     monkeypatch.setattr(P, "ensure_space_for", AsyncMock(return_value="space ok"))
     monkeypatch.setattr(P, "send_run_cmd", AsyncMock(return_value="heartbeat"))
     monkeypatch.setattr(P, "wait_for_heartbeat", AsyncMock(return_value=True))

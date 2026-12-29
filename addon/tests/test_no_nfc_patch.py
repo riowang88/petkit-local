@@ -172,6 +172,7 @@ async def test_apply_stops_when_both_files_are_already_current(monkeypatch):
     from petkit_local.web.api import patchers as P
 
     monkeypatch.setattr(P, "detect_patch_storage_dir", AsyncMock(return_value="/system"))
+    monkeypatch.setattr(P, "_sync_active_patchers", AsyncMock(return_value=True))
     monkeypatch.setattr(P, "send_run_cmd", AsyncMock(return_value="ok"))
     monkeypatch.setattr(P, "download_from_device", AsyncMock(side_effect=[b"B" * 2048, b"C" * 2048]))
     monkeypatch.setattr(P, "patch_ble", lambda data: data)
@@ -191,6 +192,7 @@ async def test_apply_uploads_both_files_and_keeps_the_other_patchers(monkeypatch
     from petkit_local.web.api import patchers as P
 
     monkeypatch.setattr(P, "detect_patch_storage_dir", AsyncMock(return_value="/system"))
+    monkeypatch.setattr(P, "_sync_active_patchers", AsyncMock(return_value=True))
     monkeypatch.setattr(P, "ensure_space_for", AsyncMock(return_value="space ok"))
     monkeypatch.setattr(P, "send_run_cmd", AsyncMock(return_value="heartbeat"))
     monkeypatch.setattr(P, "wait_for_heartbeat", AsyncMock(return_value=True))
